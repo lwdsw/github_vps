@@ -4,6 +4,9 @@ set -e
 MODE="${1:-win11}"
 TARGET="${2:-all}"
 
+# Port binding: set BIND_ADDRESS=0.0.0.0 to expose on all interfaces
+BIND_ADDRESS="${BIND_ADDRESS:-127.0.0.1}"
+
 MIN_SIZE_GB=50
 
 WINDOWS_DIR="windows"
@@ -13,16 +16,46 @@ WINDOWS_STORAGE_SUBDIR="windows/docker-windows-storage"
 UBUNTU_STORAGE_SUBDIR="ubuntu/ubuntu-data"
 
 WINDOWS_USERNAME="${WINDOWS_USERNAME:-MASTER}"
-WINDOWS_PASSWORD="${WINDOWS_PASSWORD:-admin@123}"
+WINDOWS_PASSWORD="${WINDOWS_PASSWORD:-}"
 WINDOWS_VERSION="${WINDOWS_VERSION:-11}"
 WINDOWS_RAM_SIZE="${WINDOWS_RAM_SIZE:-4G}"
 WINDOWS_CPU_CORES="${WINDOWS_CPU_CORES:-4}"
 WINDOWS_DISK_SIZE="${WINDOWS_DISK_SIZE:-64G}"
 WINDOWS_DISK2_SIZE="${WINDOWS_DISK2_SIZE:-10G}"
 
-UBUNTU_ROOT_PASSWORD="${ROOT_PASSWORD:-root}"
+UBUNTU_ROOT_PASSWORD="${ROOT_PASSWORD:-}"
 
 CURRENT_DIR="$(pwd)"
+
+# --- Input validation ---
+validate_input() {
+    local name="$1"
+    local value="$2"
+    # Block YAML/shell injection characters in environment variable values
+    if [[ "$value" =~ [\;\|\&\`\$\{\}\<\>\\\"\'] ]] || [[ "$value" == *$'\n'* ]]; then
+        echo "❌ 非法字符: $name 包含不允许的特殊字符"
+        exit 1
+    fi
+}
+
+validate_all_inputs() {
+    validate_input "WINDOWS_USERNAME" "$WINDOWS_USERNAME"
+    validate_input "WINDOWS_PASSWORD" "$WINDOWS_PASSWORD"
+    validate_input "WINDOWS_RAM_SIZE" "$WINDOWS_RAM_SIZE"
+    validate_input "WINDOWS_CPU_CORES" "$WINDOWS_CPU_CORES"
+    validate_input "WINDOWS_DISK_SIZE" "$WINDOWS_DISK_SIZE"
+    validate_input "WINDOWS_DISK2_SIZE" "$WINDOWS_DISK2_SIZE"
+    validate_input "UBUNTU_ROOT_PASSWORD" "$UBUNTU_ROOT_PASSWORD"
+}
+
+# Warn about weak passwords
+warn_weak_password() {
+    local name="$1"
+    local value="$2"
+    if [ ${#value} -lt 8 ]; then
+        echo "⚠️  警告: $name 长度小于 8 位，建议设置更强的密码"
+    fi
+}
 
 WINDOWS_PATH="$CURRENT_DIR/$WINDOWS_DIR"
 UBUNTU_PATH="$CURRENT_DIR/$UBUNTU_DIR"
@@ -118,6 +151,15 @@ prepare_ubuntu_storage() {
 start_windows() {
     echo "🪟 模式: Windows 11"
 
+    if [ -z "$WINDOWS_PASSWORD" ]; then
+        echo "❌ 错误: 请设置 WINDOWS_PASSWORD 环境变量"
+        echo "   示例: WINDOWS_PASSWORD='YourStr0ngP@ss' bash start.sh win11"
+        exit 1
+    fi
+
+    validate_all_inputs
+    warn_weak_password "WINDOWS_PASSWORD" "$WINDOWS_PASSWORD"
+
     mkdir -p "$WINDOWS_PATH"
 
     prepare_windows_storage
@@ -155,9 +197,9 @@ services:
     cap_add:
       - NET_ADMIN
     ports:
-      - "8006:8006"
-      - "3389:3389/tcp"
-      - "3389:3389/udp"
+      - "${BIND_ADDRESS}:8006:8006"
+      - "${BIND_ADDRESS}:3389:3389/tcp"
+      - "${BIND_ADDRESS}:3389:3389/udp"
     volumes:
       - "${WINDOWS_STORAGE_PATH}:/storage"
     stop_grace_period: 2m
@@ -186,6 +228,15 @@ EOF
 
 start_ubuntu() {
     echo "🐧 模式: Ubuntu Desktop"
+
+    if [ -z "$UBUNTU_ROOT_PASSWORD" ]; then
+        echo "❌ 错误: 请设置 ROOT_PASSWORD 环境变量"
+        echo "   示例: ROOT_PASSWORD='YourStr0ngP@ss' bash start.sh ubuntu"
+        exit 1
+    fi
+
+    validate_all_inputs
+    warn_weak_password "ROOT_PASSWORD" "$UBUNTU_ROOT_PASSWORD"
 
     mkdir -p "$UBUNTU_PATH"
 
@@ -225,7 +276,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 RUN mkdir -p /run/sshd /workspace && \
-    printf '\nPermitRootLogin yes\nPasswordAuthentication yes\n' >> /etc/ssh/sshd_config && \
+    printf '\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nMaxAuthTries 3\nLoginGraceTime 30\n' >> /etc/ssh/sshd_config && \
     echo "startxfce4" > /root/.xsession && \
     chmod +x /root/.xsession && \
     adduser xrdp ssl-cert
@@ -242,7 +293,10 @@ EOF
 #!/bin/bash
 set -e
 
-: "${ROOT_PASSWORD:=root}"
+if [ -z "${ROOT_PASSWORD}" ]; then
+  echo "❌ ROOT_PASSWORD 未设置，容器启动失败"
+  exit 1
+fi
 
 echo "🔐 设置 root 密码..."
 echo "root:${ROOT_PASSWORD}" | chpasswd
@@ -262,10 +316,19 @@ echo "🚀 启动 SSH 服务，外部端口 8022，容器内端口 22..."
 /usr/sbin/sshd
 
 echo "🚀 启动 Web 终端，端口 4200..."
-/usr/bin/shellinaboxd \
-  -t \
-  -p 4200 \
-  -s "/:LOGIN" &
+if [ -f /etc/shellinabox/certificate.pem ]; then
+  /usr/bin/shellinaboxd \
+    -p 4200 \
+    -s "/:LOGIN" &
+  echo "   (TLS 已启用)"
+else
+  echo "⚠️  警告: TLS 证书未找到，Web 终端将使用未加密连接"
+  echo "   建议: 生成证书以启用 HTTPS"
+  /usr/bin/shellinaboxd \
+    -t \
+    -p 4200 \
+    -s "/:LOGIN" &
+fi
 
 echo "🚀 启动 XRDP 会话服务..."
 /usr/sbin/xrdp-sesman
@@ -288,9 +351,9 @@ services:
     environment:
       ROOT_PASSWORD: "${UBUNTU_ROOT_PASSWORD}"
     ports:
-      - "3389:3389"
-      - "8022:22"
-      - "4200:4200"
+      - "${BIND_ADDRESS}:3389:3389"
+      - "${BIND_ADDRESS}:8022:22"
+      - "${BIND_ADDRESS}:4200:4200"
     volumes:
       - "${UBUNTU_STORAGE_PATH}:/workspace"
     restart: unless-stopped
@@ -392,13 +455,14 @@ show_usage() {
     echo ""
     echo "环境变量:"
     echo "  WINDOWS_USERNAME=MASTER"
-    echo "  WINDOWS_PASSWORD=admin@123"
+    echo "  WINDOWS_PASSWORD=<必须设置>"
     echo "  WINDOWS_VERSION=11"
     echo "  WINDOWS_RAM_SIZE=4G"
     echo "  WINDOWS_CPU_CORES=4"
     echo "  WINDOWS_DISK_SIZE=64G"
     echo "  WINDOWS_DISK2_SIZE=10G"
-    echo "  ROOT_PASSWORD=root"
+    echo "  ROOT_PASSWORD=<必须设置>"
+    echo "  BIND_ADDRESS=127.0.0.1  (设为 0.0.0.0 可暴露到外部网络)"
 }
 
 case "$MODE" in

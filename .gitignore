@@ -1,0 +1,12 @@
+# Environment files with secrets
+.env
+*.env.local
+
+# Generated docker-compose files (may contain passwords)
+windows/docker-compose.yml
+ubuntu/docker-compose.yml
+ubuntu/Dockerfile
+ubuntu/entrypoint.sh
+
+# Backup files
+*.bak.*
