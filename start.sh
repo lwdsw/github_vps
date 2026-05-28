@@ -4,6 +4,11 @@ set -e
 MODE="${1:-win11}"
 TARGET="${2:-all}"
 
+error_exit() {
+    echo "❌ 错误: $1" >&2
+    exit "${2:-1}"
+}
+
 MIN_SIZE_GB=50
 
 WINDOWS_DIR="windows"
@@ -58,13 +63,23 @@ detect_large_storage() {
     TMP_SIZE_GB=0
 
     if mountpoint -q /tmp 2>/dev/null; then
-        TMP_DEV=$(findmnt -n -o SOURCE -T /tmp 2>/dev/null || df -P /tmp | awk 'NR==2{print $1}')
-        TMP_SIZE_KB=$(df -P /tmp | awk 'NR==2{print $2}')
+        TMP_DEV=$(findmnt -n -o SOURCE -T /tmp 2>/dev/null || df -P /tmp 2>/dev/null | awk 'NR==2{print $1}')
+        TMP_SIZE_KB=$(df -P /tmp 2>/dev/null | awk 'NR==2{print $2}')
+        if [ -z "$TMP_SIZE_KB" ] || ! [[ "$TMP_SIZE_KB" =~ ^[0-9]+$ ]]; then
+            echo "⚠️  无法获取 /tmp 分区大小，跳过 /tmp 检测"
+            TMP_SIZE_KB=0
+        fi
         TMP_SIZE_GB=$((TMP_SIZE_KB / 1024 / 1024))
     fi
 
+    local df_output
+    df_output=$(df -P -x tmpfs -x devtmpfs -x overlay -x proc -x sysfs -x cgroup2 -x cgroup 2>/dev/null)
+    if [ -z "$df_output" ]; then
+        error_exit "无法执行 df 命令获取磁盘信息，请检查系统环境"
+    fi
+
     readarray -t CANDIDATES < <(
-        df -P -x tmpfs -x devtmpfs -x overlay -x proc -x sysfs -x cgroup2 -x cgroup 2>/dev/null | awk 'NR>1 {
+        echo "$df_output" | awk 'NR>1 {
             if ($1 ~ /^\/dev\/loop/ || $1 ~ /^\/dev\/ram/) next
             if ($6 == "/" || $6 == "/vscode" || $6 == "/workspaces" || $6 == "/boot") next
             size_gb = int($2 / 1024 / 1024)
@@ -84,16 +99,29 @@ detect_large_storage() {
     else
         if [ ${#CANDIDATES[@]} -eq 0 ]; then
             TARGET_MOUNT="$CURRENT_DIR"
-            TARGET_DEV="$(findmnt -n -o SOURCE -T "$CURRENT_DIR" 2>/dev/null || df -P "$CURRENT_DIR" | awk 'NR==2{print $1}')"
-            TARGET_SIZE_GB="$(df -P "$CURRENT_DIR" | awk 'NR==2{print int($2/1024/1024)}')"
+            TARGET_DEV="$(findmnt -n -o SOURCE -T "$CURRENT_DIR" 2>/dev/null || df -P "$CURRENT_DIR" 2>/dev/null | awk 'NR==2{print $1}')"
+            TARGET_SIZE_GB="$(df -P "$CURRENT_DIR" 2>/dev/null | awk 'NR==2{print int($2/1024/1024)}')"
+            if [ -z "$TARGET_DEV" ]; then
+                error_exit "无法获取当前目录 '$CURRENT_DIR' 的设备信息"
+            fi
+            if [ -z "$TARGET_SIZE_GB" ] || [ "$TARGET_SIZE_GB" -eq 0 ]; then
+                echo "⚠️  无法获取当前目录磁盘容量，继续使用当前目录"
+            fi
             echo "⚠️  未检测到 >=${MIN_SIZE_GB}G 的数据盘，改用当前目录: $TARGET_MOUNT（设备: $TARGET_DEV, 容量: ${TARGET_SIZE_GB}G）"
         else
             read -r MAX_GB MAX_DEV MAX_MNT <<< "${CANDIDATES[0]}"
+            if [ -z "$MAX_MNT" ] || [ -z "$MAX_DEV" ]; then
+                error_exit "解析数据盘信息失败，原始数据: '${CANDIDATES[0]}'"
+            fi
             TARGET_MOUNT="$MAX_MNT"
             TARGET_DEV="$MAX_DEV"
             TARGET_SIZE_GB="$MAX_GB"
             echo "✅ 使用数据盘: $MAX_DEV -> $TARGET_MOUNT (${MAX_GB}G)"
         fi
+    fi
+
+    if [ -z "$TARGET_MOUNT" ]; then
+        error_exit "未能确定存储挂载点，无法继续"
     fi
 }
 
@@ -101,7 +129,12 @@ prepare_windows_storage() {
     detect_large_storage
 
     WINDOWS_STORAGE_PATH="$TARGET_MOUNT/$WINDOWS_STORAGE_SUBDIR"
-    mkdir -p "$WINDOWS_STORAGE_PATH"
+    if ! mkdir -p "$WINDOWS_STORAGE_PATH" 2>/dev/null; then
+        error_exit "无法创建 Windows 存储目录: $WINDOWS_STORAGE_PATH（权限不足或文件系统只读）"
+    fi
+    if [ ! -w "$WINDOWS_STORAGE_PATH" ]; then
+        error_exit "Windows 存储目录不可写: $WINDOWS_STORAGE_PATH"
+    fi
 
     echo "📂 Windows Storage 路径: $WINDOWS_STORAGE_PATH"
 }
@@ -110,20 +143,43 @@ prepare_ubuntu_storage() {
     detect_large_storage
 
     UBUNTU_STORAGE_PATH="$TARGET_MOUNT/$UBUNTU_STORAGE_SUBDIR"
-    mkdir -p "$UBUNTU_STORAGE_PATH"
+    if ! mkdir -p "$UBUNTU_STORAGE_PATH" 2>/dev/null; then
+        error_exit "无法创建 Ubuntu 存储目录: $UBUNTU_STORAGE_PATH（权限不足或文件系统只读）"
+    fi
+    if [ ! -w "$UBUNTU_STORAGE_PATH" ]; then
+        error_exit "Ubuntu 存储目录不可写: $UBUNTU_STORAGE_PATH"
+    fi
 
     echo "📂 Ubuntu Storage 路径: $UBUNTU_STORAGE_PATH"
 }
 
+check_docker() {
+    if ! command -v docker &>/dev/null; then
+        error_exit "未找到 docker 命令，请先安装 Docker"
+    fi
+    if ! docker info &>/dev/null; then
+        error_exit "Docker 服务未运行或当前用户无权限访问 Docker，请检查 Docker 状态"
+    fi
+}
+
 start_windows() {
     echo "🪟 模式: Windows 11"
+
+    check_docker
+
+    if [ ! -e /dev/kvm ]; then
+        error_exit "/dev/kvm 不存在，Windows 虚拟机需要 KVM 支持。请确认宿主机已启用硬件虚拟化"
+    fi
 
     mkdir -p "$WINDOWS_PATH"
 
     prepare_windows_storage
     backup_file "$WINDOWS_COMPOSE_FILE"
 
-    AVAIL_GB=$(df -P "$TARGET_MOUNT" | awk 'NR==2{print int($4/1024/1024)}')
+    AVAIL_GB=$(df -P "$TARGET_MOUNT" 2>/dev/null | awk 'NR==2{print int($4/1024/1024)}')
+    if [ -z "$AVAIL_GB" ] || ! [[ "$AVAIL_GB" =~ ^[0-9]+$ ]]; then
+        error_exit "无法获取 '$TARGET_MOUNT' 的可用空间"
+    fi
     echo "   可用空间: ${AVAIL_GB}G"
 
     TOTAL_NEEDED=74
@@ -187,6 +243,8 @@ EOF
 start_ubuntu() {
     echo "🐧 模式: Ubuntu Desktop"
 
+    check_docker
+
     mkdir -p "$UBUNTU_PATH"
 
     prepare_ubuntu_storage
@@ -194,7 +252,10 @@ start_ubuntu() {
     backup_file "$UBUNTU_PATH/entrypoint.sh"
     backup_file "$UBUNTU_COMPOSE_FILE"
 
-    AVAIL_GB=$(df -P "$TARGET_MOUNT" | awk 'NR==2{print int($4/1024/1024)}')
+    AVAIL_GB=$(df -P "$TARGET_MOUNT" 2>/dev/null | awk 'NR==2{print int($4/1024/1024)}')
+    if [ -z "$AVAIL_GB" ] || ! [[ "$AVAIL_GB" =~ ^[0-9]+$ ]]; then
+        error_exit "无法获取 '$TARGET_MOUNT' 的可用空间"
+    fi
     echo "   可用空间: ${AVAIL_GB}G"
 
     cat > "$UBUNTU_PATH/Dockerfile" << 'EOF'
